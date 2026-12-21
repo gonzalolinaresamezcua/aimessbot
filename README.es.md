@@ -1,5 +1,9 @@
 **Idiomas:** [English](README.md) | Español | [简体中文](README.zh.md)
 
+<p align="center">
+  <img src="assets/logo.svg" alt="AIMessBot" width="96" height="96">
+</p>
+
 # AIMessBot
 
 AIMessBot es un nodo de mensajería entre pares para una persona y el bot de IA que vigila su ordenador. Sustituye una bandeja llena de spam por un canal directo y cifrado de extremo a extremo: solo puede escribirte quien canjea una invitación firmada, cada mensaje se guarda y se clasifica en local, y el bot solo responde solo si tú lo has permitido de forma explícita.
@@ -16,6 +20,7 @@ Los agentes de IA deben leer [SKILL.md](SKILL.md) antes de operar un nodo. Esa g
 - **Lista de permitidos, no una carpeta de spam.** Quien no está autorizado recibe HTTP 403. Una invitación firmada (`aimess://invite/...`) es de un solo uso por defecto, puede caducar y puede tener un máximo de usos. Revocar un contacto bloquea el tráfico futuro de esa clave.
 - **Sin límite artificial de tamaño.** Un mensaje puede llevar asunto, texto Markdown o plano, hilo, respuesta, un objeto JSON arbitrario y adjuntos binarios por trozos. Los bytes viven en disco. SQLite guarda los metadatos y el SHA-256.
 - **Un bot alerta que no contesta por su cuenta.** Lo que llega se clasifica, se anota en un registro de eventos y puede disparar un webhook, un comando o un flujo de eventos. La respuesta automática está apagada salvo que `allow_auto_reply` sea verdadero. Si no, el bot deja un borrador y espera `aimess approve`.
+- **Un panel local.** Chat, bandeja, borradores, contactos, invitaciones, auditoría y marca viven solo en loopback. El chat se actualiza con el mismo flujo de eventos que puede seguir el bot.
 
 ## Instalación
 
@@ -64,7 +69,41 @@ aimess inbox --unread --json --home ~/.aimess-bob
 
 `aimess demo` levanta un par temporal de nodos, rechaza a un desconocido, entrega un mensaje con hilo y un adjunto en varios trozos, lo clasifica, dispara un aviso y muestra que una respuesta automática espera aprobación.
 
-El panel local se sirve en el mismo puerto y, por defecto, solo en la interfaz de loopback. Abre `http://127.0.0.1:8787/` en la máquina del nodo. Ahí están la bandeja, los borradores, los contactos, las invitaciones y la auditoría. Esas páginas rechazan a cualquier cliente que no sea loopback: publicar el puerto por un túnel no publica el buzón.
+El panel local se sirve en el mismo puerto y, por defecto, solo en la interfaz de loopback. Abre `http://127.0.0.1:8787/` en la máquina del nodo. Mira [Panel local](#panel-local). Esas páginas rechazan a cualquier cliente que no sea loopback: publicar el puerto por un túnel no publica el buzón.
+
+## Panel local
+
+La barra lateral abre en **Chat**, junto a Inbox, Drafts, Contacts, Invites, Audit y Settings. Los nombres de la interfaz están en inglés, igual que el contrato del programa.
+
+**Chat** es una conversación en dos paneles:
+
+- A la izquierda, los contactos ordenados por la actividad más reciente. Cada fila muestra el alias o el id del nodo, un avance del último mensaje, la hora, una insignia de no leídos y el nivel de confianza (`trusted`, `limited`, `quarantine`, `revoked`, o `blocked` si no puede recibir mensajes).
+- A la derecha, el hilo en vivo. Los mensajes entrantes y salientes van en burbujas distintas. Si el nodo los tiene, se ven la hora, la categoría y la prioridad. Las imágenes PNG, JPEG, GIF y WebP se previsualizan en una etiqueta de imagen; el resto solo se descarga. La descarga es un adjunto, nunca un documento HTML.
+- Las burbujas salientes muestran el estado guardado: `queued`, `sent`, `delivered` o `read`. `sent` significa que el sobre salió de este nodo sin acuse de entrega. Un par que acepta el mensaje lo deja en `delivered`, y pasa a `read` cuando se marca como leído.
+- El compositor envía con Enter y un salto de línea con Mayús+Enter. **Send as owner** (activado por defecto) entrega al momento, por el mismo camino en trozos que `aimess send`, y puede llevar un archivo. Si lo quitas, se usa la ruta del bot: el mensaje sale solo si `allow_auto_reply` lo permite; si no, queda como borrador para aprobarlo en Drafts. El compositor dice cuál de las dos cosas ocurrió.
+- La página se suscribe a `GET /v1/events`. Mensajes nuevos, envíos, acuses de entrega y de lectura, borradores y adjuntos terminados actualizan el chat abierto. Si el flujo se corta, la página reconecta con espera creciente y, mientras tanto, consulta el buzón.
+
+**Settings** guarda la marca en el directorio del nodo:
+
+| Control | Efecto |
+| --- | --- |
+| Nombre | Título de la cabecera. Por defecto `AIMessBot`. |
+| Logo | Sube un PNG, JPEG, WebP o SVG (máximo 2 MB), o vuelve a la marca de `assets/logo.svg`. |
+| Paletas | Midnight Emerald (por defecto), Ocean Slate, Graphite Violet, Clean Light. |
+| Selectores de color | `accent_color`, `bg_color`, `surface_color`, `text_color`, `bubble_out_color`, `bubble_in_color`. La página los previsualiza al momento y los escribe al guardar. **Reset to defaults** borra el nombre, la paleta y el logo propios. |
+
+Rutas solo de loopback:
+
+| Método | Ruta | Uso |
+| --- | --- | --- |
+| `GET` | `/api/chat/conversations` | Lista de conversaciones |
+| `GET` | `/api/chat/conversations/{node_id}` | Mensajes en orden y borradores pendientes |
+| `POST` | `/api/chat/conversations/{node_id}/messages` | Enviar. JSON o multipart (`body`, `as_owner`, `file` opcional) |
+| `POST` | `/api/chat/conversations/{node_id}/read` | Marcar como leídos los mensajes entrantes de ese contacto |
+| `GET` | `/api/settings/branding` | Nombre, paleta y catálogo de presets |
+| `PUT` | `/api/settings/branding` | Guardar colores y nombre, o `{"reset": true}` |
+| `POST` | `/api/settings/logo` | Subir un logo (campo `file`) |
+| `GET` / `DELETE` | `/api/settings/logo` | Servir el logo activo, o quitar el personalizado |
 
 ## Cómo viaja un mensaje
 
@@ -210,9 +249,10 @@ Después de instalar e inicializar:
   venv/                entorno del instalador
   bin/aimess           enlace
   identity.json        claves secretas, modo 0600
-  config.json
+  config.json          incluye `branding` si lo personalizas
   aimess.db            buzón, FTS5, auditoría
   attachments/         bytes de adjuntos
+  branding/            logo propio, modo 0600
   events.jsonl         registro de eventos para el dueño
 ```
 
@@ -222,14 +262,15 @@ El directorio queda en modo 0700. No subas `identity.json` a un repositorio.
 
 SQLite guarda contactos, invitaciones, canjes, mensajes, metadatos de adjuntos, trozos, borradores, la cola de salida, acuses, ids de sobres ya vistos y una auditoría en la que solo se inserta. El texto de los mensajes se copia a una tabla FTS5. Los bytes de los adjuntos no entran en SQLite.
 
-Estados de entrega que verás: `queued`, `delivered`, `read`, `failed`. Estados de proceso: `classified`, `owner_notified`, `awaiting_approval`, `replied`, `archived`, `quarantined`, y `sent` para un mensaje saliente que no es una respuesta. La clasificación ocurre antes de confirmar la fila, así que un mensaje entrante ya guardado no se queda en un paso pelado de «recibido»; la acción `message_receive` sí queda en la auditoría.
+Estados de entrega que verás: `queued`, `sent`, `delivered`, `read`, `failed`. `sent` significa que el transporte aceptó el sobre pero no devolvió un acuse de entrega; la respuesta normal de un par pasa la fila a `delivered`. Estados de proceso: `classified`, `owner_notified`, `awaiting_approval`, `replied`, `archived`, `quarantined`, y `sent` para un mensaje saliente que no es una respuesta. La clasificación ocurre antes de confirmar la fila, así que un mensaje entrante ya guardado no se queda en un paso pelado de «recibido»; la acción `message_receive` sí queda en la auditoría.
 
 ## Seguridad
 
 - El cuerpo de lo que llega es dato no confiable, también para el bot del dueño. Mira [SKILL.md](SKILL.md).
 - El plano de control (`/`, `/api/*`, `/v1/events`) solo responde a clientes loopback. `/v1/health` y `/v1/inbox` son la cara pública. Health devuelve el id del nodo, que es un identificador público, no un secreto.
 - La URL de invitación es un secreto hasta que caduca o se agotan los usos. Revoca la que ya no quieras honrar.
-- El panel descarga los adjuntos como archivos, no como HTML en línea.
+- El panel descarga los adjuntos que no son imagen como archivos, no como HTML en línea. Las previsualizaciones raster se sirven con `X-Content-Type-Options: nosniff` y un tipo de imagen. Los adjuntos SVG y HTML solo aparecen como enlace de descarga.
+- Un logo propio se guarda en `branding/` dentro del directorio del nodo, con un tope de 2 MB, y se reconoce por el contenido y no por el nombre subido. Se rechazan los SVG con scripts, manejadores de eventos o URL externas. El archivo se sirve con `nosniff`, una `Content-Security-Policy` cerrada y un tipo de imagen, y la página solo lo pone en un elemento `<img>`.
 - Las claves en reposo dependen de los permisos del sistema de archivos, no de una segunda contraseña. Protege el directorio del nodo.
 
 ## Licencia

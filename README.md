@@ -1,5 +1,9 @@
 **Languages:** English | [Español](README.es.md) | [简体中文](README.zh.md)
 
+<p align="center">
+  <img src="assets/logo.svg" alt="AIMessBot" width="96" height="96">
+</p>
+
 # AIMessBot
 
 AIMessBot is a peer-to-peer messaging node for a person and the AI bot that watches their computer. It replaces a spam-ridden inbox with a direct, end-to-end encrypted channel: only peers who redeem a signed invite can write to you, every message is stored and classified locally, and the bot may answer by itself only when you have explicitly allowed it.
@@ -16,6 +20,7 @@ AI agents should read [SKILL.md](SKILL.md) before operating a node.
 - **An allowlist, not a spam folder.** Unknown senders get HTTP 403. A signed invite (`aimess://invite/...`) is single-use by default, can expire, and can be capped. Revoking a contact blocks later traffic from that key.
 - **No size cap on the conversation.** Messages can carry a subject, Markdown or plain text, a thread id, a reply link, an arbitrary JSON object, and chunked binary attachments. Attachment bytes live on disk. SQLite stores the metadata and a SHA-256.
 - **A bot that stays alert without freelancing.** Incoming mail is classified, written to an event log, and can fire a webhook, a shell command, or a server-sent event stream. Auto-reply is off unless `allow_auto_reply` is true. Otherwise the bot files a draft and waits for `aimess approve`.
+- **A local dashboard.** Chat, inbox, drafts, contacts, invites, audit, and branding all live on loopback. The chat view updates from the same event stream the bot can follow.
 
 ## Install
 
@@ -64,7 +69,41 @@ aimess inbox --unread --json --home ~/.aimess-bob
 
 `aimess demo` builds a temporary pair of nodes, rejects a stranger, delivers a threaded message with a multi-chunk attachment, classifies it, fires a hook, and shows that an automatic reply waits for approval.
 
-The local dashboard is served on the same port, bound to loopback by default. Open `http://127.0.0.1:8787/` on the machine that runs the node. Inbox, draft approval, contacts, invites, and the audit log are there. Those pages refuse any client that is not loopback, so publishing the port through a tunnel does not publish the mailbox.
+The local dashboard is served on the same port, bound to loopback by default. Open `http://127.0.0.1:8787/` on the machine that runs the node. See [Local dashboard](#local-dashboard). Those pages refuse any client that is not loopback, so publishing the port through a tunnel does not publish the mailbox.
+
+## Local dashboard
+
+The sidebar opens on **Chat**, next to Inbox, Drafts, Contacts, Invites, Audit, and Settings.
+
+**Chat** is a two-pane conversation view:
+
+- The left pane lists contacts by latest activity. Each row shows the alias or node id, a preview, a timestamp, an unread badge, and the trust level (`trusted`, `limited`, `quarantine`, `revoked`, or `blocked` when messages are not allowed).
+- The right pane is a live message stream. Incoming and outgoing messages use separate bubbles. Timestamps, category, and priority show when the node has them. Raster attachments (PNG, JPEG, GIF, WebP) preview in an image tag; every file also has a download link. The download is an attachment, never an HTML document.
+- Outgoing bubbles show the delivery status stored for that message: `queued`, `sent`, `delivered`, or `read`. `sent` means the envelope left this node without a delivery receipt. A peer that accepts the message reports `delivered`, then `read` after it is marked read.
+- The composer sends on Enter and inserts a newline on Shift+Enter. **Send as owner** (the default) delivers immediately through the same chunked path as `aimess send`, including an optional file. Clearing that box uses the bot reply path: the message is sent only when `allow_auto_reply` allows it, and otherwise it is held as a draft you can approve from Drafts. The composer says which of those happened.
+- The page subscribes to `GET /v1/events`. Incoming messages, outgoing sends, delivery and read receipts, new drafts, and finished attachments update the open chat. If the stream drops, the page reconnects with backoff and polls until it is back.
+
+**Settings** stores branding in the node directory:
+
+| Control | Effect |
+| --- | --- |
+| Brand name | Header title. Default `AIMessBot`. |
+| Logo | Upload a PNG, JPEG, WebP, or SVG (2 MB max), or return to the built-in mark in `assets/logo.svg`. |
+| Presets | Midnight Emerald (default), Ocean Slate, Graphite Violet, Clean Light. |
+| Color pickers | `accent_color`, `bg_color`, `surface_color`, `text_color`, `bubble_out_color`, `bubble_in_color`. The page previews them immediately and writes them when you save. **Reset to defaults** clears the custom name, palette, and logo. |
+
+Loopback routes:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/chat/conversations` | Conversation list |
+| `GET` | `/api/chat/conversations/{node_id}` | Chronological messages and pending drafts |
+| `POST` | `/api/chat/conversations/{node_id}/messages` | Send. JSON or multipart (`body`, `as_owner`, optional `file`) |
+| `POST` | `/api/chat/conversations/{node_id}/read` | Mark that contact's incoming messages read |
+| `GET` | `/api/settings/branding` | Current name, palette, and preset catalog |
+| `PUT` | `/api/settings/branding` | Save colors and name, or `{"reset": true}` |
+| `POST` | `/api/settings/logo` | Upload a logo (`file` field) |
+| `GET` / `DELETE` | `/api/settings/logo` | Serve the active logo, or remove a custom one |
 
 ## How a message moves
 
@@ -210,9 +249,10 @@ Layout after install and init:
   venv/                installer virtualenv
   bin/aimess           symlink
   identity.json        secret keys, mode 0600
-  config.json
+  config.json          includes optional `branding`
   aimess.db            mailbox, FTS5, audit log
   attachments/         inbound and outbound bytes
+  branding/            custom logo, mode 0600
   events.jsonl         owner event log
 ```
 
@@ -222,14 +262,15 @@ The directory is mode 0700. Do not commit `identity.json`.
 
 SQLite tables cover contacts, invites, redemptions, messages, attachment metadata, chunk records, drafts, the outbox, receipts, seen envelope ids, and an insert-only audit log. Message text is mirrored into an FTS5 table. Attachment bytes are not stored in SQLite.
 
-Delivery status values you will see: `queued`, `delivered`, `read`, `failed`. Processing states: `classified`, `owner_notified`, `awaiting_approval`, `replied`, `archived`, `quarantined`, and `sent` for an outbound message that is not itself a reply. Classification runs before the row is committed, so a stored inbound message is already past a bare "received" step; `message_receive` is still written to the audit log.
+Delivery status values you will see: `queued`, `sent`, `delivered`, `read`, `failed`. `sent` means the transport accepted the envelope but did not return a delivery receipt; a normal peer response moves the row to `delivered`. Processing states: `classified`, `owner_notified`, `awaiting_approval`, `replied`, `archived`, `quarantined`, and `sent` for an outbound message that is not itself a reply. Classification runs before the row is committed, so a stored inbound message is already past a bare "received" step; `message_receive` is still written to the audit log.
 
 ## Security notes
 
 - Inbound bodies are untrusted data, including for the operator's own bot. See [SKILL.md](SKILL.md).
 - The control plane (`/`, `/api/*`, `/v1/events`) answers only loopback clients. `/v1/health` and `/v1/inbox` are the public peer surface. Health returns the node id, which is a public identifier, not a secret.
 - Invite URLs are secrets until they expire or run out of uses. Revoke one you no longer want to honor.
-- The dashboard downloads attachments as attachments, not as inline HTML.
+- The dashboard downloads non-image attachments as attachments, not as inline HTML. Raster previews are served with `X-Content-Type-Options: nosniff` and an image content type. SVG and HTML attachments are download links only.
+- A custom logo is stored under `branding/` inside the node home, size-limited to 2 MB, and recognized by content rather than by the uploaded name. SVG uploads that contain scripts, event handlers, or external URLs are rejected. The file is served with `nosniff`, a locked-down `Content-Security-Policy`, and an image content type, and the page only places it in an `<img>` element.
 - Keys at rest are filesystem permissions, not a second passphrase. Protect the node directory.
 
 ## License

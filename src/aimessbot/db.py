@@ -210,6 +210,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(direction, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_peer ON messages(peer_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(status, next_attempt_at);
 """
 
@@ -610,6 +611,54 @@ class Database:
                 (thread_id,),
             ).fetchall()
         return [self._message_out(_dict(row)) for row in rows]
+
+    def list_peer_messages(self, peer_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM messages
+                WHERE peer_id=?
+                ORDER BY created_at ASC, rowid ASC
+                """,
+                (peer_id,),
+            ).fetchall()
+        return [self._message_out(_dict(row)) for row in rows]
+
+    def peer_activity(self) -> dict[str, dict]:
+        """Per-peer unread counts plus the latest message and pending draft."""
+        with self._lock:
+            messages = self._conn.execute(
+                """
+                SELECT peer_id, direction, subject, body, status, created_at, read_at
+                FROM messages
+                ORDER BY created_at ASC, rowid ASC
+                """
+            ).fetchall()
+            drafts = self._conn.execute(
+                """
+                SELECT peer_id, subject, body, created_at, state
+                FROM drafts
+                WHERE state='awaiting_approval'
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+        activity: dict[str, dict] = {}
+        for row in messages:
+            item = activity.setdefault(
+                row["peer_id"],
+                {"unread": 0, "pending_drafts": 0, "last_message": None, "last_draft": None},
+            )
+            item["last_message"] = _dict(row)
+            if row["direction"] == "in" and row["read_at"] is None:
+                item["unread"] += 1
+        for row in drafts:
+            item = activity.setdefault(
+                row["peer_id"],
+                {"unread": 0, "pending_drafts": 0, "last_message": None, "last_draft": None},
+            )
+            item["pending_drafts"] += 1
+            item["last_draft"] = _dict(row)
+        return activity
 
     def search(self, query: str, limit: int = 50) -> list[dict]:
         if not query:
