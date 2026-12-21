@@ -15,6 +15,7 @@ import httpx
 
 from aimessbot import __version__
 from aimessbot.attachments import AttachmentStore
+from aimessbot.chat import conversation_summary, merge_timeline, public_draft, public_message
 from aimessbot.classifier import classify_message
 from aimessbot.codec import b64d, b64e, canonical
 from aimessbot.config import (
@@ -420,7 +421,9 @@ class Node:
                 )
         status = self._transmit_items(contact, items)
         logger.info("Message %s to %s status=%s", message_id, peer_id, status)
-        return self.db.get_message(message_id)
+        message = self.db.get_message(message_id)
+        self._publish_chat("message.sent", public_message(message))
+        return message
 
     def request_reply(
         self,
@@ -586,7 +589,130 @@ class Node:
             }
             self._attempt_item(contact, item, attempt=0, from_outbox=False)
         self.db.audit("local", "message_read", {"id": message_id})
-        return self.db.get_message(message_id)
+        updated = self.db.get_message(message_id)
+        self._publish_chat("message.status", public_message(updated))
+        return updated
+
+    def list_conversations(self) -> list[dict]:
+        activity = self.db.peer_activity()
+        empty = {"unread": 0, "pending_drafts": 0, "last_message": None, "last_draft": None}
+        rows = [
+            conversation_summary(contact, activity.get(contact["node_id"], empty))
+            for contact in self.db.list_contacts()
+        ]
+        rows.sort(key=lambda item: item.get("activity_at") or "", reverse=True)
+        return rows
+
+    def conversation(self, peer_id: str) -> dict:
+        contact = self._require_contact(peer_id)
+        messages = self.db.list_peer_messages(peer_id)
+        drafts = [
+            draft
+            for draft in self.db.list_drafts("awaiting_approval")
+            if draft["peer_id"] == peer_id
+        ]
+        unread = sum(
+            1 for message in messages if message["direction"] == "in" and not message.get("read_at")
+        )
+        return {
+            "ok": True,
+            "peer_id": peer_id,
+            "contact": {
+                "node_id": contact["node_id"],
+                "alias": contact.get("alias"),
+                "trust_level": contact["trust_level"],
+                "allow_messages": bool(contact["allow_messages"]),
+                "allow_attachments": bool(contact["allow_attachments"]),
+                "allow_auto_reply": bool(contact["allow_auto_reply"]),
+            },
+            "unread": unread,
+            "messages": merge_timeline(messages, drafts),
+        }
+
+    def send_chat(
+        self,
+        peer_id: str,
+        *,
+        body: str = "",
+        subject: str | None = None,
+        as_owner: bool = True,
+        attachment_paths: list[str | Path] | None = None,
+    ) -> dict:
+        """Owner chat send, or the bot path which may hold a draft."""
+        paths = [Path(path) for path in (attachment_paths or [])]
+        if paths and not as_owner:
+            raise ConfigError("attachments require an owner send")
+        text = body or ""
+        if not text.strip() and not paths:
+            raise ConfigError("empty_message")
+        anchor_thread, anchor_reply = self._chat_anchor(peer_id)
+        if as_owner:
+            message = self.send_message(
+                peer_id,
+                body=text,
+                subject=subject,
+                thread_id=anchor_thread,
+                in_reply_to=anchor_reply,
+                attachment_paths=paths,
+            )
+            return {
+                "ok": True,
+                "mode": "sent",
+                "as_owner": True,
+                "held": False,
+                "message": public_message(message),
+            }
+        result = self.request_reply(
+            peer_id,
+            body=text,
+            subject=subject,
+            thread_id=anchor_thread,
+            in_reply_to=anchor_reply,
+        )
+        if result["mode"] == "draft":
+            return {
+                "ok": True,
+                "mode": "draft",
+                "as_owner": False,
+                "held": True,
+                "draft": public_draft(result["draft"]),
+            }
+        return {
+            "ok": True,
+            "mode": "sent",
+            "as_owner": False,
+            "held": False,
+            "message": public_message(result["message"]),
+        }
+
+    def mark_conversation_read(self, peer_id: str) -> dict:
+        self._require_contact(peer_id)
+        marked = 0
+        for message in self.db.list_peer_messages(peer_id):
+            if message["direction"] == "in" and not message.get("read_at"):
+                self.mark_read(message["id"])
+                marked += 1
+        return {"ok": True, "peer_id": peer_id, "marked": marked}
+
+    def _chat_anchor(self, peer_id: str) -> tuple[str | None, str | None]:
+        messages = self.db.list_peer_messages(peer_id)
+        if not messages:
+            return None, None
+        last = messages[-1]
+        return last.get("thread_id"), last.get("id")
+
+    def _publish_chat(self, event: str, message: dict) -> None:
+        try:
+            self.notifier.publish(
+                {
+                    "event": event,
+                    "node_id": self.identity.node_id,
+                    "message": message,
+                },
+                deliver_hooks=False,
+            )
+        except Exception:
+            logger.exception("Failed to publish %s", event)
 
     def get_attachment(self, attachment_id: str) -> dict:
         attachment = self.db.get_attachment(attachment_id)
@@ -929,7 +1055,9 @@ class Node:
                 if not message.get("delivered_at"):
                     fields["delivered_at"] = stamp
             if fields:
-                self.db.update_message(message_id, **fields)
+                updated = self.db.update_message(message_id, **fields)
+                if updated:
+                    self._publish_chat("message.status", public_message(updated))
         self.db.insert_receipt(
             {
                 "id": envelope["id"],
@@ -1003,6 +1131,16 @@ class Node:
         )
         self.db.audit("system", "attachment_complete", {"id": attachment_id, "sha256": digest})
         logger.info("Attachment %s stored and verified", attachment_id)
+        self._publish_chat(
+            "attachment.ready",
+            {
+                "id": attachment.get("message_id"),
+                "peer_id": attachment.get("peer_id"),
+                "attachment_id": attachment_id,
+                "filename": attachment.get("filename"),
+                "complete": True,
+            },
+        )
 
     def _make_receipt(self, contact: dict, message_id: str, kind: str) -> dict | None:
         try:
@@ -1034,7 +1172,7 @@ class Node:
     def _attempt_item(self, contact: dict, item: dict, *, attempt: int, from_outbox: bool) -> str:
         try:
             envelope = self._seal_outbox_item(contact, item)
-            self._deliver(contact["endpoint"], envelope)
+            result = self._deliver(contact["endpoint"], envelope)
         except TemporaryError as exc:
             self._schedule_retry(item, attempt=attempt + 1, error=str(exc))
             return "queued"
@@ -1044,13 +1182,16 @@ class Node:
         if from_outbox or self.db.get_outbox(item["id"]):
             self.db.update_outbox(item["id"], status="delivered", last_error=None)
         if item["kind"] == "message":
-            self.db.update_message(
-                item["id"],
-                status="delivered",
-                delivered_at=utcnow_iso(),
-                last_error=None,
-                attempt_count=attempt,
-            )
+            body = result.body if isinstance(getattr(result, "body", None), dict) else {}
+            confirmed = body.get("status") == "delivered" or bool(body.get("receipt"))
+            fields = {
+                "status": "delivered" if confirmed else "sent",
+                "last_error": None,
+                "attempt_count": attempt,
+            }
+            if confirmed:
+                fields["delivered_at"] = utcnow_iso()
+            self.db.update_message(item["id"], **fields)
         return "delivered"
 
     def _schedule_retry(self, item: dict, *, attempt: int, error: str) -> None:
@@ -1267,6 +1408,7 @@ def _backup_node_data(home: Path) -> None:
         source = home / name
         if source.exists():
             source.rename(backup / name)
-    attachments = home / "attachments"
-    if attachments.exists():
-        attachments.rename(backup / "attachments")
+    for name in ("attachments", "branding", "uploads"):
+        directory = home / name
+        if directory.exists():
+            directory.rename(backup / name)

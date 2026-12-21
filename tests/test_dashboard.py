@@ -15,7 +15,12 @@ def test_dashboard_and_local_api(tmp_path):
         page = client.get("/")
         assert page.status_code == 200
         assert "AIMessBot" in page.text
+        assert "Chat" in page.text
         assert "Inbox" in page.text
+        assert "Settings" in page.text
+        assert "Send as owner" in page.text
+        assert "queued, sent, delivered, or read" in page.text
+        assert "/api/settings/logo" in page.text
         status = client.get("/api/status")
         assert status.status_code == 200
         assert status.json()["node_id"] == node.identity.node_id
